@@ -1,72 +1,77 @@
-# S0-5 Schema spike (owner B, due G0 2026-11-06)
+# S1-5 Repo cache, checkouts, runner image, container lifecycle (owner B, Sprint 1)
 
-Goal (§16 S0-5): read CodeGraph's DB from Python; edge metadata; PPR latency on the largest graph; confirm or drop
-the §13.0 open items. G0 needs "PPR latency acceptable" (target p95 < 500 ms per query). Decides option A (Python service).
+Goal (§16 S1-5, WP3): give every run a pinned, read-only checkout of the task's `base_commit` (or stale commit)
+and a tool container with no network, read-only mounts and guaranteed cleanup. **Acceptance:** no network;
+read-only verified. S1-6 (`McpToolSet`) and S1-7 (F0 adapter) launch their MCP servers through this.
 
-Output: `scripts/s0_5_schema.py` (stdlib sqlite3 + numpy) + `docs/spikes/s0-5.md`. Proposed design edits → `ADDONS.md` §4.
+Inputs: design §4 runtime rules, §5 `Environment`, D10; S0-4 findings 4–8 (tmpfs + `:ro` DB route; named
+containers + `docker rm -f`); validity rule 7 (`.git` never mounted).
 
-## Early probe (Django `1860f0a3f4`)
-- Open read-only needs `file:...?immutable=1` (plain `-readonly` fails on the pristine copy: no `-shm`).
-- Python graph has **7** edge kinds (contains, calls, instantiates, imports, references, extends, decorates), not 13.
-- `metadata.confidence` present on 135,334 / 194,344 edges; values 0.4–0.95 (not 0.6–0.95); absent → 1.
+## Proposed choices (check in before coding)
+1. **Checkouts are `git archive` trees, not git worktrees.** A worktree has a `.git` file; rule 7 says no `.git`
+   in tool containers. Archive trees are what S0-4/S0-5 used. Cached once per `(repo, sha)` at
+   `$EVALH_CACHE/trees/<owner>__<name>-<sha10>`, mounted `:ro`, so runs can share them safely. Design §8 says
+   "worktrees": note the change in ADDONS.
+2. **Bare clones are blobless:** `git clone --bare --filter=blob:none` at `$EVALH_CACHE/repos/<owner>__<name>.git`
+   (same layout as the S0-3 census). Full history is needed for stale commits (k = 20 first-parent before
+   `base_commit`); blobs are fetched only for archived commits.
+3. **One runner image** `evalh/runner:<tag>`, built `FROM evalh/codegraph:f72c9d2` (upstream untouched) plus
+   Python 3.12 and ripgrep. Serves F0, A–E and F (D10). Built for arm64 and amd64. evalh code and Python deps for
+   the A–E/F servers are added in S1-6, when those servers exist.
+4. **Lifecycle = async context manager** in `evalh/infra/sandbox/docker_env.py`: builds the `docker run -i` argv
+   (named `evalh-<run_id>`, `--network none`, tree `:ro` at `/repo`, index DB `:ro`, tmpfs `/repo/.codegraph` and
+   `/tmp`, CPU/memory limits) and always `docker rm -f` on exit, including on errors and cancel. The MCP stdio
+   client (S1-6) runs that argv; no Docker SDK, just the CLI via `asyncio` subprocess.
+5. **`Environment` protocol** (design §5) goes in `evalh/core/interfaces.py`, a shared file owned by A (S1-1):
+   agree its shape at the Mon Nov 9 interfaces meeting before adding.
 
-## Progress (2026-11-05)
-Steps 1–7 done; results in `docs/spikes/s0-5.md`, proposed edits in `ADDONS.md` §4. Largest graph measured:
-home-assistant/core, PPR p95 351 ms (PASS). azure-sdk-for-python index failed (likely memory); proposed size cap.
+## Progress
+- **Step 1 done (2026-11-08).** `evalh/plugins/domains/coding/repos.py` + `tests/test_repos.py` (6 tests, local git,
+  no network). Checkout uses `read-tree -u` into a separate work tree, not `git archive`: same speed on a blobless
+  clone (git 2.54 batches blob fetches, ~1 s for flask), and archive applies `export-ignore`/`export-subst`.
+  Real check, django `0cabed9efa`: clone 10 s / 84 MB; tree 4.3 s, 2,818 `.py` files (= GitHub API count), no `.git`;
+  stale k=20 `d66137b39b` matches `git rev-list --first-parent`; stale tree 1.9 s; cached call 0.02 s.
+  Shallow clones are refused. S0-4/S0-5 cache data moved to `~/evalh-cache/spikes/` (shallow clones and trees with
+  `.codegraph/` inside would have been reused under the same names).
+- **Step 2 done (2026-11-12).** `docker/runner/Dockerfile`: CodeGraph base + ripgrep + CPython 3.12.14 via pinned
+  uv 0.12.5 (bookworm has 3.11 only). No entrypoint. Both images rebuilt multi-arch
+  (`--platform linux/arm64,linux/amd64`, containerd store). Checked in `--network none` on both arches:
+  Python 3.12.14, ripgrep 13.0.0, codegraph 1.6.2, `uname -m` aarch64 / x86_64.
+- **Step 3 done (2026-11-12).** `evalh/infra/sandbox/docker_env.py`: `docker_argv` (S0-4 frozen route) +
+  `tool_container` async CM, shielded `docker rm -f` on exit. `tests/test_docker_env.py` 10 tests (argv, bad
+  run_id, cleanup on exit/error/cancel; Docker faked). `just check`: 26 pass. Infra-vs-agent failure tagging
+  left to the run loop; `Environment` protocol waits for A (`interfaces.py`).
+- **Step 4 done (2026-11-12).** `tests/test_docker_acceptance.py` (`-m docker`, excluded by default,
+  `just test-docker`, skips without the image): net blocked, `/repo` ro, `/tmp` + `/repo/.codegraph` rw, no `.git`,
+  index DB SHA-256 unchanged + no `-wal` after a CodeGraph MCP `codegraph_search`, no `evalh-*` left after an
+  error. 3 pass in ~1.5 s. Negative control: dropping `--network none` fails the test (`net=open`).
+  **Finding:** Docker can't create the tmpfs mountpoint inside a `:ro` bind, and clean trees have no
+  `.codegraph/` (S0-4 trees did). Fix: `ensure_tree` always leaves an empty `.codegraph/` (also on cached trees,
+  so every variant sees the same tree); `docker_argv` raises if missing. Agent-facing listing tools (S1-6) should
+  hide `.codegraph/` so A-E don't see a CodeGraph hint.
+- **Step 5 done (2026-11-13).** `docs/runbook.md`: image builds (multi-arch), cache layout, tool containers,
+  `just check` / `test-docker` / `smoke`. Every command run as written.
 
 ## Steps
-1. Read DB from Python via `sqlite3` URI `mode=ro&immutable=1` → verify: node/edge counts match S0-4 (62,854 / 194,344); DB SHA-256 unchanged after.
-2. Schema notes: nodes/edges/files columns F needs (id, kind, file, line range, qualified name, signature, docstring); FTS table coverage → verify: table in `s0-5.md` with `schema.sql:line` at `f72c9d2`.
-3. Edge metadata: kinds, confidence distribution per kind, other metadata keys; check where confidence is set in source → verify: per-kind table + `file:line` refs.
-4. Pick largest graphs: list pool repos (HF `repo` column only), index the 3 likely-largest (e.g. sympy, scikit-learn, matplotlib; adjust after listing) in the Node 22 container → verify: node/edge counts per repo; largest named.
-5. PPR timing: numpy power iteration (bincount matvec), α = 0.25, τ/ρ/confidence weights, tol 1e-6; global PageRank once; 100 random seed sets of 50 nodes → verify: p50/p95/max ms and iterations on the largest graph; π sums to 1.
-6. §13.0 open items: dedup "8-call memory" (`explore-dedup.ts`), confidence range, Linux-kernel index time → verify: each confirmed with `file:line` or dropped.
-7. Write `docs/spikes/s0-5.md` + `ADDONS.md` §4 (proposed, needs A's sign-off) → verify: `just check` passes; numbers reproducible by the script.
+1. `repos.py`: `ensure_clone(repo)`, `ensure_tree(repo, sha)` (archive → temp dir → atomic rename; idempotent),
+   `stale_commit(repo, sha, k)` → verify: unit tests on a tiny local git repo (no network): tree matches
+   `git ls-tree`, no `.git`, second call is a no-op, stale commit is k first-parent steps back.
+2. `docker/runner.Dockerfile` → verify: builds on arm64 and cross-builds amd64; `python3.12 --version`,
+   `rg --version`, `codegraph version` = 1.6.2 inside.
+3. `docker_env.py` argv builder + context manager → verify: unit tests on argv (no Docker in CI); cleanup runs
+   when the body raises or is cancelled (fake runner).
+4. Container acceptance test (`pytest -m docker`, skipped without Docker, run by hand) → verify on a real tree:
+   - outbound socket fails (no network);
+   - write to `/repo` fails; write to `/tmp` and `/repo/.codegraph` works;
+   - index DB SHA-256 unchanged after a CodeGraph MCP session (S0-4 acceptance, now through `docker_env`);
+   - no `.git` visible in `/repo`;
+   - no container named `evalh-*` left after exit, even after an exception.
+5. `just check` passes; spike-free notes in `docs/runbook.md` (build image, cache layout) → verify: commands
+   in the runbook run as written.
 
-## Decisions to confirm
-- Add `numpy` as direct dep (`uv add numpy`; already installed via `datasets`). No scipy — bincount matvec is enough.
-- Local `~/codegraph` clone is checked out at `a0174cee`; read source at `f72c9d2` via `git show`, don't change the checkout.
+## Out of scope
+A–E MCP server and `McpToolSet` (S1-6), F0 adapter (S1-7), index builds for the pool (S2-4), Windows/WSL
+run-through (teammate, after merge).
 
 ---
 
-# S0-3 Dataset census (owner A, due G0 2026-11-06)
-
-Goal (§16 S0-3): show whether the pool supports a repo-disjoint `dev150` + `test_core` (750 Python tasks, 100 post-cutoff), or switch to the `holdout_repos` fallback at G0.
-
-Output: `scripts/s0_3_census.py` (counts only) + `docs/spikes/s0-3.md`. No task text, patches or issue bodies are committed (licensing, CLAUDE.md). Raw data stays in the Hugging Face cache.
-
-## Probe results so far (2026-11-04, metadata only)
-
-| Source | Rows | Python-only patches | Repos | `created_at` range | License on card |
-|---|---|---|---|---|---|
-| `czlll/SWE-bench_Lite` | 274 | 274 | 12 (django 102, sympy 66) | 2012-09 .. 2023-07 | none listed |
-| `czlll/Loc-Bench_V1` | 560 | 475 | 165 | 2015-11 .. 2025-02 (epoch ms) | none listed |
-| `SWE-bench-Live/SWE-bench-Live` `full` | 1,888 | 1,291 | 223 | 2021-07 .. **2025-09-02** | MIT |
-| `SWE-bench-Live/MultiLang` | 1,077 | 0 (8 other languages) | | up to 2026-07 | |
-
-- Instance-ID overlap: Lite∩Loc 0, Lite∩Live 0, Loc∩Live 5. Union 2,716 rows.
-- Python pool before filters: about 2,035 tasks. **Size is not the problem.**
-- **Risk: post-cutoff.** The newest public Python task is 2025-09-02. The Sonnet 5.5 and Haiku 5.5 training cutoffs aren't in the local API docs. If either is later, no public dataset has post-cutoff Python tasks.
-
-## Progress (2026-11-05)
-
-All 9 steps done. Results in `docs/spikes/s0-3.md`. Post-cutoff came back 0, so option (a) was
-sized (1,364 candidate PRs in the 20 largest repos) and proposed in `ADDONS.md` §3. Collecting the tasks is not started.
-
-## Steps
-
-1. Model cutoffs → verify: Sonnet 5.5 and Haiku 5.5 cutoffs taken from Anthropic's models overview page, with URL and date, in `s0-3.md`.
-2. Loader + normaliser for the 3 sources (one row schema; `created_at` to UTC; Python-only filter; dedupe the 5 shared IDs) → verify: row counts match the table above.
-3. Gold from `edit_functions` / `added_functions` (czlll) and from the patch (Live) → verify: on Lite + Loc, patch-derived gold files equal the `edit_functions` files for ≥ 95% of tasks; differences listed by ID.
-4. Mechanical tags: `multi_hop`, `paraphrase`, `explicit_path`, `repo_size` (needs node counts from the S2-4 index build, so marked pending) → verify: tag counts per source; 10 random tasks checked by hand.
-5. Post-cutoff supply: count Python tasks after each model's cutoff → verify: number per model. If < 100, write up option (a) below with an effort estimate.
-6. Repo-disjoint split feasibility: greedy assignment of whole repos to `dev150` with stratification on `multi_hop` and source; remainder is the test pool → verify: dev150 = 150 ± 5, test pool ≥ 500 benchmark tasks, no repo in both.
-7. Stale eligibility (gold file changed in the 20 first-parent commits before `base_commit`) on a sample of 10 repos, via bare clones under `EVALH_CACHE` → verify: eligible share per repo; extrapolated count; full count deferred to S2-4.
-8. Licenses: record what each dataset card and each sampled repo license says → verify: table in `s0-3.md`; anything unclear is marked "do not redistribute".
-9. Write `docs/spikes/s0-3.md` with the census table, the G0 recommendation and any design-doc edits proposed (in `ADDONS.md`, not applied) → verify: `just check` passes; every number is reproducible by `uv run python scripts/s0_3_census.py`.
-
-## Post-cutoff options if step 5 comes back < 100
-
-- **(a) Mine our own (recommended):** localization needs only issue text, base commit and the merged patch, not a test harness. Collect Python issue → PR pairs merged after the cutoff from the repos already in the pool, using the GitHub API. Estimate: about 2 pd extra, a GitHub token, and a filter for linked issues and source-only patches.
-- **(b) Hand-made only:** the planned ~30 tasks. Too few for a slice (< 30 is descriptive only).
-- **(c) Drop the post-cutoff slice:** rely on the memory-probe gate alone. Weakest; contamination becomes a stated limitation.

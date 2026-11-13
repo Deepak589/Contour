@@ -10,6 +10,9 @@ lint:
 test:
     uv run pytest -q
 
+test-docker:
+    uv run pytest -q -m docker
+
 # Live LLM call (a few cents). By hand only, never CI.
 smoke *args:
     uv run --env-file .env python scripts/llm_smoke.py {{args}}
