@@ -10,6 +10,10 @@ lint:
 test:
     uv run pytest -q
 
+# Live LLM call (a few cents). By hand only, never CI.
+smoke *args:
+    uv run --env-file .env python scripts/llm_smoke.py {{args}}
+
 fmt:
     uv run ruff format .
     uv run ruff check --fix .

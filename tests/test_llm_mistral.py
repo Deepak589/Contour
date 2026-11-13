@@ -97,3 +97,54 @@ def test_factory_unknown_and_anthropic() -> None:
         make_client({"provider": "nope"})
     with pytest.raises(NotImplementedError):
         make_client({"provider": "anthropic"})
+
+
+class SeqChat:
+    """Returns canned responses in order; records every request."""
+
+    def __init__(self, *responses: Any) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete_async(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return self.responses.pop(0)
+
+
+async def test_multi_turn_tool_loop_to_submit() -> None:
+    """read_file -> tool result -> submit_locations -> end_turn; history is re-sent in order."""
+    read = NS(id="c1", function=NS(name="read_file", arguments='{"path": "calc.py"}'))
+    submit = NS(
+        id="c2",
+        function=NS(name="submit_locations", arguments='{"locations": [{"file": "calc.py"}]}'),
+    )
+    chat = SeqChat(
+        _response("tool_calls", None, [read]),
+        _response("tool_calls", "", [submit]),
+        _response("stop", "done"),
+    )
+    client = MistralClient(model="m", sdk=NS(chat=chat))
+    history = [Message(role="system", content="sys"), Message(role="user", content="find bug")]
+
+    for _ in range(3):
+        out = await client.complete(history, [SPEC], 64)
+        history.append(out.message)
+        for tc in out.message.tool_calls:
+            history.append(
+                Message(role="tool", content="ok", tool_call_id=tc.id, tool_name=tc.name)
+            )
+
+    assert [c["messages"][-1]["role"] for c in chat.calls] == ["user", "tool", "tool"]
+    last = chat.calls[2]["messages"]
+    assert [m["role"] for m in last] == ["system", "user", "assistant", "tool", "assistant", "tool"]
+    assert last[2]["tool_calls"][0] == {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path": "calc.py"}'},
+    }
+    assert last[3] == {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "ok"}
+    assert last[5]["tool_call_id"] == "c2"
+    submitted = history[4].tool_calls[0]
+    assert submitted.name == "submit_locations"
+    assert submitted.args == {"locations": [{"file": "calc.py"}]}
+    assert out.stop_reason == "end_turn" and out.message.content == "done"
