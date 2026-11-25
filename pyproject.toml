@@ -10,6 +10,8 @@ dependencies = [
     "numpy>=2.5.4",
     "pydantic>=2.14.2",
     "pyyaml>=6.0.3",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-python>=0.25.0",
     "typer>=0.27.3",
 ]
 
@@ -41,6 +43,9 @@ markers = ["docker: real-container acceptance; run by hand with `just test-docke
 addopts = "-m 'not docker'"
 
 [dependency-groups]
+dense = [
+    "sentence-transformers>=6.3.0",
+]
 dev = [
     "hypothesis>=6.170.14",
     "mypy>=2.4.1",
