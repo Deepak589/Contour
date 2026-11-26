@@ -109,6 +109,11 @@ def test_literal_goes_to_innermost_symbol(side: sqlite3.Connection) -> None:
 def test_identifiers_skip_plain_words() -> None:
     q = "The model `save` breaks when QuerySet.bulk_create() calls parse_header or getName"
     assert seeds.identifiers(q) == ["save", "QuerySet.bulk_create", "parse_header", "getName"]
+    # Backticked call with arguments: only the leading dotted name counts.
+    assert seeds.identifiers("`QuerySet.bulk_create(objs)` and `Model.save(update_fields=x)`") == [
+        "QuerySet.bulk_create",
+        "Model.save",
+    ]
 
 
 def test_exact_prefers_qualified_then_colocated(side: sqlite3.Connection) -> None:

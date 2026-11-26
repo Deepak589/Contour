@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from cg_fixture import make_db
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -82,6 +83,17 @@ def test_cache_hit_on_second_build(tmp_path: Path) -> None:
     counts = sidedb.build(db, tree, tmp_path / "side_c2.db", cache)
     assert counts["cache_hits"] == 1 and counts["symbols"] == 3
     assert _ids(first) == _ids(tmp_path / "side_c2.db")
+
+
+def test_failed_build_leaves_no_side_db(tmp_path: Path) -> None:
+    tree, out = tmp_path / "tree", tmp_path / "side.db"
+    tree.mkdir()  # a.py missing from the checkout
+    db = make_db(tmp_path / "cg.db", _nodes(SRC_V1, "Bar"), edges=[])
+    with pytest.raises(FileNotFoundError):
+        sidedb.build(db, tree, out)
+    assert not out.exists()
+    (tree / "a.py").write_text(SRC_V1, encoding="utf-8", newline="\n")
+    assert sidedb.build(db, tree, out)["symbols"] == 3  # retry works despite the leftover .tmp
 
 
 def test_skeletons() -> None:

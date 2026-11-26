@@ -37,6 +37,8 @@ CREATE TABLE chunks (
     end_line INTEGER NOT NULL, chunk_hash TEXT NOT NULL, chars INTEGER NOT NULL,
     PRIMARY KEY (stable_id, ord)
 );
+CREATE INDEX symbols_name ON symbols (name COLLATE NOCASE);
+CREATE INDEX symbols_file ON symbols (file);
 CREATE TABLE files (path TEXT PRIMARY KEY, node_id TEXT, content_hash TEXT);
 CREATE VIRTUAL TABLE fts USING fts5(ident, signature, docstring, literals, stable_id UNINDEXED);
 """
@@ -98,69 +100,76 @@ def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> 
     cc = sqlite3.connect(cache) if cache else None
     if cc:
         cc.execute(_CACHE_SCHEMA)
-    db = sqlite3.connect(out)
-    db.executescript(SCHEMA)
-    hits = 0
-    for path in sorted(by_file):
-        file_nodes = sorted(by_file[path], key=lambda n: (n.start_line, n.end_line, n.id))
-        source = (tree / path).read_bytes()
-        chash = hashlib.sha256(source).hexdigest()
-        spans = [(n.kind, n.qualified_name, n.name, n.start_line, n.end_line) for n in file_nodes]
-        key = ids.body_hash(json.dumps([path, chash, spans]))
-        row = (
-            cc.execute("SELECT payload FROM file_units WHERE key = ?", (key,)).fetchone()
-            if cc
-            else None
-        )
-        if row:
-            units, hits = json.loads(row[0]), hits + 1
-        else:
-            units = file_units(path, source, file_nodes)
-            if cc:
-                cc.execute("INSERT INTO file_units VALUES (?, ?)", (key, json.dumps(units)))
-        db.execute("INSERT INTO files VALUES (?, ?, ?)", (path, file_node.get(path), chash))
-        for n, u in zip(file_nodes, units, strict=True):
-            db.execute(
-                "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    u["stable_id"],
-                    n.id,
-                    path,
-                    n.kind,
-                    n.name,
-                    n.qualified_name,
-                    u["ordinal"],
-                    n.start_line,
-                    n.end_line,
-                    u["body_hash"],
-                    u["handle_chars"],
-                    u["l1"],
-                    len(u["l1"]),
-                ),
+    tmp = out.with_name(out.name + ".tmp")  # renamed to `out` only once complete
+    tmp.unlink(missing_ok=True)  # leftover of a failed build
+    db = sqlite3.connect(tmp)
+    try:  # close on failure too, or Windows keeps the .tmp locked
+        db.executescript(SCHEMA)
+        hits = 0
+        for path in sorted(by_file):
+            file_nodes = sorted(by_file[path], key=lambda n: (n.start_line, n.end_line, n.id))
+            source = (tree / path).read_bytes()
+            chash = hashlib.sha256(source).hexdigest()
+            spans = [
+                (n.kind, n.qualified_name, n.name, n.start_line, n.end_line) for n in file_nodes
+            ]
+            key = ids.body_hash(json.dumps([path, chash, spans]))
+            row = (
+                cc.execute("SELECT payload FROM file_units WHERE key = ?", (key,)).fetchone()
+                if cc
+                else None
             )
-            db.execute(
-                "INSERT INTO fts VALUES (?, ?, ?, ?, ?)",
-                (
-                    f"{n.name} {n.qualified_name} {split_ident(n.name)}",
-                    n.signature or "",
-                    n.docstring or "",
-                    u["literals"],
-                    u["stable_id"],
-                ),
-            )
-            db.executemany(
-                "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?)",
-                [(u["stable_id"], i, *c) for i, c in enumerate(u["chunks"])],
-            )
-    db.executemany("INSERT OR IGNORE INTO files VALUES (?, ?, NULL)", sorted(file_node.items()))
-    db.commit()
-    counts = {
-        "files": len(by_file),
-        "symbols": db.execute("SELECT count(*) FROM symbols").fetchone()[0],
-        "chunks": db.execute("SELECT count(*) FROM chunks").fetchone()[0],
-        "cache_hits": hits,
-    }
-    db.close()
+            if row:
+                units, hits = json.loads(row[0]), hits + 1
+            else:
+                units = file_units(path, source, file_nodes)
+                if cc:
+                    cc.execute("INSERT INTO file_units VALUES (?, ?)", (key, json.dumps(units)))
+            db.execute("INSERT INTO files VALUES (?, ?, ?)", (path, file_node.get(path), chash))
+            for n, u in zip(file_nodes, units, strict=True):
+                db.execute(
+                    "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        u["stable_id"],
+                        n.id,
+                        path,
+                        n.kind,
+                        n.name,
+                        n.qualified_name,
+                        u["ordinal"],
+                        n.start_line,
+                        n.end_line,
+                        u["body_hash"],
+                        u["handle_chars"],
+                        u["l1"],
+                        len(u["l1"]),
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO fts VALUES (?, ?, ?, ?, ?)",
+                    (
+                        f"{n.name} {n.qualified_name} {split_ident(n.name)}",
+                        n.signature or "",
+                        n.docstring or "",
+                        u["literals"],
+                        u["stable_id"],
+                    ),
+                )
+                db.executemany(
+                    "INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?)",
+                    [(u["stable_id"], i, *c) for i, c in enumerate(u["chunks"])],
+                )
+        db.executemany("INSERT OR IGNORE INTO files VALUES (?, ?, NULL)", sorted(file_node.items()))
+        db.commit()
+        counts = {
+            "files": len(by_file),
+            "symbols": db.execute("SELECT count(*) FROM symbols").fetchone()[0],
+            "chunks": db.execute("SELECT count(*) FROM chunks").fetchone()[0],
+            "cache_hits": hits,
+        }
+    finally:
+        db.close()
+    tmp.replace(out)
     if cc:
         cc.commit()
         cc.close()

@@ -42,7 +42,9 @@ uv sync                      # install (after every pull that changes uv.lock)
 just check                   # ruff + ruff format --check + mypy strict + pytest — must pass before commit
 just fmt                     # auto-format + auto-fix
 just test                    # pytest only
+uv run --group dense ...     # code needing BGE-M3/torch; a plain `uv run`/`uv sync` uninstalls the group
 ```
+No `just` on PATH (e.g. Git Bash on Windows) → run the `uv run` lines from `justfile` directly.
 Ruff skips `.claude/` and `*.md`. CI runs the same checks with no API key.
 
 ## Claude API rules (every Claude request)
@@ -71,6 +73,17 @@ Ruff skips `.claude/` and `*.md`. CI runs the same checks with no API key.
 - With `CODEGRAPH_NO_DAEMON=1`, a held writer lock → `process.exit(1)` (`src/mcp/index.ts` `startDirect`),
   not read-only. Read-only fallback lives only on the daemon/proxy path. S0-4 decides the freeze route.
 - Frozen-index acceptance: SHA-256 of `.codegraph/codegraph.db` (+ `-wal`) unchanged after a run.
+- Image `evalh/codegraph:f72c9d2` (`docker/codegraph/Dockerfile`). On Windows, index inside a Docker volume, not a
+  bind mount (too slow).
+- Python reads the DB only via `evalh/plugins/indexes/common/codegraph_db.py` (`mode=ro&immutable=1`: no -wal/-shm,
+  safe only because the DB is frozen).
+- Schema quirks: `nodes.signature` is the parameter list only (`(self)`); `start_line` is the `def` line (decorators
+  excluded); qualified names use `::`; edge FKs aren't enforced (drop strays); edge kind order = `src/types.ts:64-78`.
+
+## Variant F code
+- `evalh/plugins/indexes/common/`: shared by C and F (CodeGraph reader, dense vectors). F: `.../multires_v2/`.
+- Side DB per (repo, commit), never overwritten. Per-repo caches (file units, embeddings) are shared across commits.
+- Dense = BGE-M3 at the revision pinned in `common/vectors.py`. CPU is ~4 texts/s → full builds run on GPU.
 
 ## Study validity rules (never break)
 1. No Variant F agent runs before gate G1.
@@ -84,7 +97,9 @@ Ruff skips `.claude/` and `*.md`. CI runs the same checks with no API key.
 8. Fit F's parameters on `dev150` only (repo-disjoint from `test_core`).
 
 ## Environment
-- Dev machine: macOS (Apple Silicon). Images must build for arm64 as well as amd64.
+- Dev machines: macOS (Apple Silicon) and Windows 11 (amd64). Images must build for arm64 as well as amd64.
+- Windows: extract trees with `git -c core.autocrlf=false archive`. Git for Windows sets `autocrlf=true`
+  system-wide, and CRLF trees change CodeGraph's graph and every body hash.
 - Cache outside repo: `EVALH_CACHE` (default `~/evalh-cache`) — bare clones, worktrees, indexes, embeddings.
 - Tool containers: `--network none`, read-only checkout + index mounts, tmpfs scratch.
 - `runs/` and `.env` are gitignored. Never commit API keys or task text before licensing is checked (S0-3).

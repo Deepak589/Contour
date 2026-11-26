@@ -21,7 +21,7 @@ TOP = 50
 
 # Identifier-looking token: dotted/`::` name, or a word with `_`, a camelCase hump or a `(`.
 _IDENT = re.compile(
-    r"`([^`\s]+)`|([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*)(\()?"
+    r"`([A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*)[^`\s]*`|([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*)(\()?"
 )
 # `django/db/models/query.py:123`, or a traceback line `File ".../query.py", line 123`.
 _PATH = re.compile(r"([\w./\\-]+\.pyi?)\b(?:\"?, line |:)?(\d+)?")

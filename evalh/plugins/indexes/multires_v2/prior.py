@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from functools import cache
 
 import numpy as np
 
@@ -33,6 +34,7 @@ _GENERATED = re.compile(r"_pb2(_grpc)?\.py$|_pb2\.pyi$")
 _MENTIONS_TESTS = re.compile(r"\b(test|tests|testing|spec|verify|verifies)\b", re.IGNORECASE)
 
 
+@cache  # many nodes share a file: HA has 424k nodes but 21k paths
 def is_low_value(path: str) -> bool:
     lower = path.lower()
     name = lower.rsplit("/", 1)[-1]
@@ -46,6 +48,7 @@ def is_low_value(path: str) -> bool:
     )
 
 
+@cache
 def is_generated(path: str, flagged: bool) -> bool:
     """`flagged` is CodeGraph's `files.generated` verdict (filename or banner)."""
     return flagged or _GENERATED.search(path) is not None
