@@ -129,7 +129,14 @@ reopened by the step 3 numbers below. Trees must be extracted with `git -c core.
    | Django (62,854 / 194,344) | 267 ms | 89 ms |
    | home-assistant `a02e81ce94` (424,117 / 1,228,971) | **2,363 ms** | **870 ms** |
    S0-5 (Mac, NumPy): 103 / 351 ms. Per HA iteration: matvec 9.0 ms + elementwise 8.8 ms, ~38 iterations.
-   Open: decide graph backend + which machine the 500 ms target applies to.
+   **Decided (2026-12-02): keep NumPy bincount** (`centrality.py`, no SciPy dep) **and scope `p95 < 500 ms`
+   to the canonical dev machine, macOS Apple Silicon** (CLAUDE.md "Dev machine: macOS"). Measured p95 on the
+   chosen backend/machine (S0-5, `docs/spikes/s0-5.md:79-82`): Django `1860f0a3f4` (62,854 / 194,344) = **103 ms**;
+   home-assistant `376e7e9618` (410,968 / 1,186,571) = **351 ms** — both PASS. The Windows amd64 box is a build/dev
+   machine only, not the perf reference: it misses on both backends (table above; HA `a02e81ce94` (424,117 /
+   1,228,971) = 2,363 ms NumPy / 870 ms SciPy). SciPy CSR is 2.7–3.0× faster but still > 500 ms there; adopt it only
+   if a Windows-hosted run becomes required. **Unverified:** home-assistant `a02e81ce94` was never timed on the Mac
+   (the S0-5 HA index is `376e7e9618`); put that on dev-D as a follow-up measurement if the exact commit matters.
 4. Done (`seeds.py`). Django (CRLF tree): error-string query → `QuerySet::bulk_create` s0 #1 (BM25 #2 behind its
    test). Seeds 130–175 ms per query.
 4a. Done (`common/vectors.py`, `multires_v2/dense.py`), BGE-M3 rev `5617a9f`. Text = qualified name + signature
