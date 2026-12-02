@@ -154,3 +154,63 @@ split, stratify `dev150` by repo size (e.g. node-count bands from S2-4) instead 
 
 ### How to apply
 Edit §13.0, §13.1, §13.2, §1a (pool filter) and the G0 readiness facts in §17. No change to `CLAUDE.md`.
+
+---
+
+## 5. Variant F readiness review against CodeGraph source
+
+**Status:** proposed 2026-11-24, needs sign-off from A and B. Evidence: CodeGraph source at `f72c9d2` (line refs below).
+**Why:** before S3 builds F, check §13 against what F0's `codegraph_explore` actually does, so F beats the real
+baseline and not a simplified one. Items 1–4 change the study's validity or F's design; 5–8 are smaller.
+
+### What F0's explore does (summary)
+- **Candidate pool is small.** At most 8 entry points from lexical search (`src/context/index.ts:1114-1116`), BFS depth 3,
+  about 25 nodes per entry, 200 nodes total (`src/mcp/tools.ts:4552-4557`, `src/context/index.ts:1223`). Glue
+  callers/callees are added only from files already in the pool, cap 60 (`tools.ts:4662-4684`).
+- **RWR is a tiebreak, not the ranker.** Undirected, α = 0.25, fixed 25 iterations, over the pool only, `contains`
+  excluded (`tools.ts:4354-4393`). Mass is summed per **file** (`tools.ts:5247-5254`). Files sort by a fixed key
+  order: pinned path → named symbol → corroborated (≥ 2 terms) → graph mass → term hits → penalties
+  (`tools.ts:5372-5424`).
+- **Most of explore's code handles agent-written queries:** file paths pinned (`tools.ts:4443-4467`), `path:line`
+  anchors resolved to the enclosing callable (`tools.ts:4587-4607`), every named symbol seeded via the exact-name
+  index (`tools.ts:4808-4815`), and an English-stopword guard for bare words (`tools.ts:4768-4781`).
+- **Test, generated and i18n files are penalised or hard-excluded** unless the query mentions tests
+  (`tools.ts:1350-1358`, `5123-5128`, `5135-5158`).
+- Output tiers are 13k / 18k / 24k / 24k characters by file count (`tools.ts:317-410`), as §13.0 says.
+
+### Edits
+
+1. **§13.3a Stage 1 fit: fit on agent queries too, not only issue text.** In the agent loop the model writes the
+   query: short symbol bags, paths, stack-trace lines. F0 is tuned for exactly those shapes. Fitting τ, ρ, β on issue
+   text alone fits a query distribution F never sees at run time. Use issue text **plus** the `explore`/search queries
+   logged by F0 and D on `dev50` in S2-7 (`dev50` ⊂ `dev150`, so rule 8 holds). Report recall on each query set.
+2. **§13.2 Seeds: define the "exact" ranker and add pinned seeds.** The exact ranker matches query identifier tokens to
+   `name` / `qualified_name` (case-sensitive first, then case-insensitive), with a co-location boost when 2+ named
+   symbols share a file (as `src/context/index.ts:554-574`). Paths and `path:line` anchors in the query become
+   **pinned** seeds: the file's or enclosing symbol's handle is always selected, the same way the top-3 floor is.
+   Without this, F loses the stack-trace case that F0 handles directly, and §13.7's "lexical blind spot" gets worse.
+3. **§13.2 / §13.3 Path prior for tests and generated code.** PPR spreads mass into test files, because tests call
+   everything. Gold is source code: SWE-bench keeps test edits in a separate `test_patch` (Loc-Bench unverified). Add a fixed multiplicative prior on `rel`, using
+   F0's own values: 0.5 for test/low-value paths, 0.3 for generated (`tools.ts:515,522`). Off if the query mentions
+   tests. Fixed, not fitted, so it stays at 9 fitted values. Add `F − prior` to the §13.5 ablations only if budget allows.
+4. **§1a Outcomes: the signature-line exposure rule favours F.** F's L1 skeleton contains the signature line, so one
+   skeleton counts as exposure, while F0 mostly shows bodies. D8 rejects handles as exposure for this reason, but the
+   signature line lets most of that bias back in. Keep the rule (it's variant-neutral as written), but make H6's
+   secondary check explicit: report H6 on `T_body` as a pre-registered sensitivity analysis. If F wins on `T_loc` but
+   not on `T_body`, the report must say the gain comes from skeletons.
+5. **§9 / S3-4: add an F0 recall-ceiling diagnostic.** For each `dev150` task, record whether any gold symbol is in F0's
+   200-node pool at all. F's whole-graph PPR removes that ceiling; this shows whether F wins on recall or on packing.
+   Reproduced in Python from the same DB (lexical entry points + BFS), labelled as an approximation of F0.
+6. **§13.2 τ for `contains`.** F0 leaves `contains` out of its walk. In Django it is 30% of edges (59,010 / 194,344,
+   `docs/spikes/s0-5.md`), and reversed it links every method to all its siblings. Let the Stage 1 search range for
+   τ_contains include 0.
+7. **§13.0 table row "RWR … undirected, restart 0.25".** Add: "fixed 25 iterations, no convergence check, file-level
+   mass sum" (`tools.ts:4380-4393`, `5247-5254`). File-level summing favours large files; F scores symbols. This is a
+   difference to name in the report, not a defect to fix.
+8. **§13.2 Dense seeds: risk note.** Only 75% of Django symbols have a signature and 22% a docstring
+   (`docs/spikes/s0-5.md`). Embedding signature + docstring alone may add little. Keep the design (the `F − hybrid`
+   ablation measures it), but log the share of symbols with empty dense text per repo in `IndexBuildRecord`.
+
+### How to apply
+Edit §1a Outcomes (item 4), §9 (items 4, 5), §13.0 (7), §13.2 (2, 3, 6, 8), §13.3a (1), §13.5 (3, optional) and
+S3-2 / S3-4 acceptance in §16 (2, 5). Apply together with §4, since both touch §13.0 and §13.2. No change to `CLAUDE.md`.
