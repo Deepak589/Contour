@@ -26,7 +26,7 @@ from pathlib import Path
 
 from evalh.core.errors import InfraError
 
-RUNNER_IMAGE = "evalh/runner:s1-5"
+RUNNER_IMAGE = "evalh/runner:s1-6"
 _NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # `docker run` exit codes meaning the container never ran its command (measured 2026-12-02).
 # Daemon down exits 1, same as a crashing server, so tool_container checks the daemon first.

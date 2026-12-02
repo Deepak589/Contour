@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 
 from evalh.core.schemas import Capabilities, Completion, Message, ToolSpec
 
@@ -17,3 +17,11 @@ class LLMClient(Protocol):
     async def complete(
         self, messages: list[Message], tools: list[ToolSpec], max_output_tokens: int
     ) -> Completion: ...
+
+
+class ToolSet(Protocol):
+    """Tools one run's agent can call. Wrappers (decorators) implement it too."""
+
+    def specs(self) -> list[ToolSpec]: ...
+
+    async def call(self, name: str, args: dict[str, Any]) -> str: ...

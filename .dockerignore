@@ -1,0 +1,5 @@
+# Build context is the repo root (runner image needs evalh/); send only what the Dockerfiles copy.
+*
+!evalh/
+!docker/
+**/__pycache__

@@ -24,6 +24,7 @@ from evalh.infra.sandbox.docker_env import (
     container_name,
     tool_container,
 )
+from evalh.plugins.tools.mcp_toolset import open_toolset
 
 pytestmark = [
     pytest.mark.docker,
@@ -195,3 +196,24 @@ async def test_exit_code_tagging(
             check_exit(code)
     else:
         check_exit(code)
+
+
+SHARED_TOOLS = ["/opt/evalh/venv/bin/python", "-m", "evalh.plugins.indexes.server"]
+SHARED_TOOLS += ["--root", "/repo", "--tools", "grep,read_file"]
+
+
+async def test_shared_tools_server_in_container(indexed: tuple[Path, Path]) -> None:
+    """S1-6: the shared grep/read_file server runs in the real image over MCP stdio."""
+    tree, db = indexed
+    before = sha(db)
+    async with tool_container(rid(), tree, SHARED_TOOLS, index_db=db) as argv:
+        async with open_toolset([argv]) as ts:
+            assert {s.name for s in ts.specs()} == {"grep", "read_file"}
+            assert "calc.py:1:def add(a, b):" in await ts.call("grep", {"pattern": "def add"})
+            out = await ts.call("read_file", {"path": "calc.py", "start_line": 6})
+            assert out.startswith("calc.py lines 6-") and "def run(self):" in out
+            # the mounted index is invisible to A–E tools
+            assert ".codegraph" not in await ts.call("grep", {"pattern": "SQLite|add"})
+            hidden = await ts.call("read_file", {"path": ".codegraph/codegraph.db"})
+            assert hidden.startswith("Error:")
+    assert sha(db) == before
