@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from evalh.core.errors import InfraError
 from evalh.infra.sandbox import docker_env
-from evalh.infra.sandbox.docker_env import docker_argv, tool_container
+from evalh.infra.sandbox.docker_env import check_exit, docker_argv, tool_container
 
 CMD = ["codegraph", "serve", "--mcp"]
 
@@ -16,6 +17,11 @@ CMD = ["codegraph", "serve", "--mcp"]
 @pytest.fixture(autouse=True)
 def mountpoint(tmp_path: Path) -> None:
     (tmp_path / ".codegraph").mkdir()  # as repos.ensure_tree leaves it
+
+
+@pytest.fixture(autouse=True)
+def daemon_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docker_env, "_daemon_ok", lambda: True)
 
 
 def pairs(argv: list[str]) -> set[tuple[str, str]]:
@@ -87,3 +93,24 @@ async def test_cleanup_on_cancel(tmp_path: Path, removed: list[str]) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert removed == ["evalh-cx"]
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_start_failure_is_infra(code: int) -> None:
+    with pytest.raises(InfraError, match=f"exit {code}"):
+        check_exit(code)
+
+
+@pytest.mark.parametrize("code", [0, 1, 2, 3, 137, -9])
+def test_variant_exit_is_not_infra(code: int) -> None:
+    check_exit(code)  # agent failure or success: no InfraError
+
+
+async def test_daemon_down_is_infra(
+    tmp_path: Path, removed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docker_env, "_daemon_ok", lambda: False)
+    with pytest.raises(InfraError, match="daemon"):
+        async with tool_container("dd", tmp_path, CMD):
+            pytest.fail("must not yield when the daemon is down")
+    assert removed == []  # nothing was started

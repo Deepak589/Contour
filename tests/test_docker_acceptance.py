@@ -17,7 +17,13 @@ from typing import Any
 
 import pytest
 
-from evalh.infra.sandbox.docker_env import RUNNER_IMAGE, container_name, tool_container
+from evalh.core.errors import InfraError
+from evalh.infra.sandbox.docker_env import (
+    RUNNER_IMAGE,
+    check_exit,
+    container_name,
+    tool_container,
+)
 
 pytestmark = [
     pytest.mark.docker,
@@ -168,3 +174,24 @@ async def test_no_container_left_after_error(indexed: tuple[Path, Path]) -> None
     await asyncio.wait_for(p.wait(), 30)
     _, ps = await run(["docker", "ps", "-aq", "--filter", f"name={container_name(run_id)}"])
     assert ps.strip() == ""
+
+
+@pytest.mark.parametrize(
+    ("image", "cmd", "infra"),
+    [
+        ("evalh/no-such-image:x", ["true"], True),  # 125
+        (RUNNER_IMAGE, ["no-such-cmd"], True),  # 127
+        (RUNNER_IMAGE, ["sh", "-c", "exit 3"], False),  # variant's own failure
+    ],
+)
+async def test_exit_code_tagging(
+    indexed: tuple[Path, Path], image: str, cmd: list[str], infra: bool
+) -> None:
+    tree, _ = indexed
+    async with tool_container(rid(), tree, cmd, image=image) as argv:
+        code, _ = await run([*argv[:3], "--pull", "never", *argv[3:]])
+    if infra:
+        with pytest.raises(InfraError):
+            check_exit(code)
+    else:
+        check_exit(code)

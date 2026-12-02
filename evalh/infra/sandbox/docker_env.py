@@ -9,6 +9,10 @@ No network. The container is named so it can be force-removed: killing the docke
 (e.g. when the MCP client dies) leaves the container running.
 
 The MCP stdio client (S1-6) spawns `argv` itself; this module never talks to the container.
+
+Failure classes (§4): a container that fails to start is `infra` (InfraError); anything the
+variant's own process does after starting is `agent`. The spawner passes the exit code of
+`docker run` to `check_exit`.
 """
 
 from __future__ import annotations
@@ -20,8 +24,23 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from evalh.core.errors import InfraError
+
 RUNNER_IMAGE = "evalh/runner:s1-5"
 _NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# `docker run` exit codes meaning the container never ran its command (measured 2026-12-02).
+# Daemon down exits 1, same as a crashing server, so tool_container checks the daemon first.
+_START_FAILED = {
+    125: "docker run failed (image, mount or daemon error)",
+    126: "command in image not executable",
+    127: "command not found in image",
+}
+
+
+def check_exit(returncode: int) -> None:
+    """Raise InfraError if `docker run` exited because the container failed to start."""
+    if returncode in _START_FAILED:
+        raise InfraError(f"container start failed: exit {returncode}, {_START_FAILED[returncode]}")
 
 
 def container_name(run_id: str) -> str:
@@ -51,6 +70,10 @@ def docker_argv(
     return [*argv, image, *command]
 
 
+def _daemon_ok() -> bool:
+    return subprocess.run(["docker", "info"], capture_output=True, check=False).returncode == 0
+
+
 def _remove(name: str) -> None:
     # Exit code ignored: "no such container" is the normal case after --rm.
     subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
@@ -65,8 +88,14 @@ async def tool_container(
     index_db: Path | None = None,
     image: str = RUNNER_IMAGE,
 ) -> AsyncIterator[list[str]]:
-    """Yield the argv to spawn; `docker rm -f` on exit, including on error and cancel."""
+    """Yield the argv to spawn; `docker rm -f` on exit, including on error and cancel.
+
+    Raises InfraError before yielding if the Docker daemon is unreachable.
+    """
     argv = docker_argv(run_id, tree, command, index_db=index_db, image=image)
+    # ponytail: daemon dying mid-run exits 1 and is tagged agent; add stderr match if seen.
+    if not await asyncio.to_thread(_daemon_ok):
+        raise InfraError("Docker daemon unreachable")
     try:
         yield argv
     finally:
