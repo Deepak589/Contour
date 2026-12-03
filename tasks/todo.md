@@ -143,6 +143,25 @@ reopened by the step 3 numbers below. Trees must be extracted with `git -c core.
    + docstring. babel `63c168eee4` LF, CPU (8 threads): 1,605 rows, empty share 2.2% (36, mostly classes),
    cold 372 s = 4.3 texts/s, warm 0.05 s, self top-1 50/50, query 243 ms. Django extrapolates to ~3 h CPU → GPU.
 5. Done (`prior.py`). Patterns copied from F0 with `file:line`.
+6. Step 6 / S3-4 prep — offline recall bench. Code: `evalh/plugins/indexes/recall/{__init__,queries,bench}.py`
+   (F recall@20 through the multires_v2 pipeline; F0 pool-ceiling approximation = ≤8 lexical entry points +
+   BFS depth 3, `contains` excluded, cap 200; ADDONS §5.5), CLI `scripts/s0_4_recall.py`, tests
+   `tests/test_recall_bench.py` (6, on `tests/cg_fixture.py`). `just check` equivalent green at HEAD:
+   ruff + `ruff format --check` + mypy (25 files) + **55 passed**.
+   Bench on the only built index (Django `1860f0a3f4`, 62,854 / 194,344, db sha256 `cb5e225d…`):
+   - dev150 slice `pytest-dev/pytest` (16 tasks, 27 gold symbols) → recall@20 **0.0** (macro and micro),
+     F0 any-gold rate **0.0**, mean F0 pool **200**. Gold symbols are pytest symbols and do not exist in a
+     Django graph, so both are degenerate; they do show the pipeline and the ceiling walk running.
+   - `--repo django/django` under the dev150-only default → **refused** ("dev150 has no django/django tasks").
+   **Blocker (contract):** step 6's "Django `dev150` tasks ONLY" is unsatisfiable. The census split is
+   *repo-level*: dev150 = 46 repos × all their pool tasks (155), `test_ids` = every other repo. `django/django`
+   has 137 pool tasks and **0** dev150 tasks (DEV_MAX_REPO_TASKS=25 caps repos; dev repos are whole-repo), and
+   **0/137** django tasks sit at the one indexed commit `1860f0a3f4`. Every built index (django `1860f0a3f4`,
+   home-assistant `376e7e9618`/`a02e81ce94`, babel `63c168eee4`) is a test-pool repo. So S3-4 cannot produce a
+   study number until either (a) an index is built for a dev150 repo (`pytest-dev/pytest`, `falconry/falcon`,
+   `python-attrs/attrs`, …), or (b) the split is changed so Django tasks enter dev150. The CLI defaults to
+   dev150-only and refuses rather than silently substituting test-pool tasks; `--all-tasks` is the explicit
+   diagnostic opt-out (label it, never fit on it). Agent-query set is empty (no S2-7 logs yet) and reported so.
 
 ---
 
