@@ -200,7 +200,10 @@ reopened by the step 3 numbers below. Trees must be extracted with `git -c core.
    new `tests/test_anchor_seeds.py` (parse kinds, fallback equality with `sd.seeds`, frame pinning, Hypothesis
    property at unit weights). Checks at HEAD: ruff ✓, `ruff format --check` ✓ (52 files), mypy ✓ (32 files), pytest
    **91 passed, 1 failed, 6 deselected** — the single failure is dev-D's Windows-only `tests/test_repos.py:66`
-   (item 7), unchanged by this work.
+   (item 7), unchanged by this work. Re-run in the canonical Linux container (`python:3.12-slim`, `uv sync
+   --locked`) at HEAD `58cf08a`: ruff ✓, `ruff format --check` ✓ (52 files), mypy ✓ (32 files), pytest
+   **92 passed, 6 deselected** — `just check` is green at the merged HEAD and the Windows-only failure does not
+   reproduce.
    Diagnostic run (only built index: Django `1860f0a3f4`, db sha256 `cb5e225d…`; dev150 slice
    `pytest-dev/pytest`, 16 tasks / 27 gold, label `…-warm`): **f / bm25 / lexical all recall@20 0.0**, macro and
    micro, F0 any-gold rate 0.0, mean F0 pool 200.0 — pytest gold symbols are absent from a Django graph, so this is
