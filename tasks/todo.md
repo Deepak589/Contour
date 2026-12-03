@@ -162,18 +162,23 @@ reopened by the step 3 numbers below. Trees must be extracted with `git -c core.
    `python-attrs/attrs`, …), or (b) the split is changed so Django tasks enter dev150. The CLI defaults to
    dev150-only and refuses rather than silently substituting test-pool tasks; `--all-tasks` is the explicit
    diagnostic opt-out (label it, never fit on it). Agent-query set is empty (no S2-7 logs yet) and reported so.
-7. Merge-ready checkpoint (2026-12-02). Rebased onto `origin/dev-D` (`bd05550`, `pull --rebase`); one conflict in
+7. Merge-ready checkpoint (2026-12-02, **done**). Rebased onto `origin/dev-D` (`bd05550`, `pull --rebase`); one conflict in
    `tasks/todo.md` (B's new S1-5 section vs this branch's rewrite) resolved by keeping **both** documents — nothing
-   dropped. `new_arch` is now 0 behind / 5 ahead of `origin/dev-D`. Checks here: ruff ✓, `ruff format --check` ✓,
-   mypy ✓ (31 files), pytest **82 passed, 1 failed, 6 deselected**. The failure is dev-D's
+   dropped. `new_arch` is now 0 behind / 5 ahead of `origin/dev-D`. Checks on this Windows box: ruff ✓,
+   `ruff format --check` ✓, mypy ✓ (31 files), pytest **82 passed, 1 failed, 6 deselected**. Re-run at HEAD in the
+   canonical environment (Linux, `python:3.12-slim`, `uv sync --locked`, container venv): ruff ✓, format ✓ (50 files),
+   mypy ✓ (31 files), pytest **83 passed, 6 deselected** — `just check` is **green at HEAD**; the one local failure
+   does not reproduce. That failure is dev-D's
    `tests/test_repos.py::test_tree_is_plain_checkout`: `tests/test_repos.py:66` compares `str(p.relative_to(tree))`
    (backslashes on Windows) with `git ls-tree` (forward slashes). Behind it is a real dev-D defect:
    `ensure_tree` (`evalh/plugins/domains/coding/repos.py:91-99`) runs `read-tree -u` without
    `-c core.autocrlf=false`, so with `core.autocrlf=true` (system config here) trees come out CRLF — probe: LF blob
    `b"x = 1\n"` → tree `b'x = 1\r\n'`. That is the lessons.md validity trap (CRLF changes CodeGraph's graph: +60
    `references` on Django, and every body hash/size). Both are pre-existing on dev-D (only `3314ffb` touched those
-   files) and invisible to CI (`ubuntu-latest`). Flagged, not fixed (B's S1-5). **Checkpoint NOT claimed done** —
-   `just check` is red on this Windows box; don't build Windows-hosted `dev150` indexes until LF is pinned.
+   files) and invisible to CI (`ubuntu-latest`). Flagged, not fixed (B's S1-5) — both are **Windows-host only**:
+   on Linux `core.autocrlf` is unset, so the tree is LF and the path separator is `/`. Don't build Windows-hosted
+   `dev150` indexes until LF is pinned (`-c core.autocrlf=false`). Nothing pushed; merge waits on an explicit
+   user go-ahead.
 
 ---
 
