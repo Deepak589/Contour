@@ -2,8 +2,12 @@
 
 Two measurements per (task, query):
 
-* **F recall@20** — seed the multires ranker (`seeds` → `transition` → `ppr` → `rel`),
-  take the top 20 nodes, and count how many of the task's gold symbols appear there.
+* **F recall@5 / recall@20** — seed the multires ranker (`seeds` → `transition` → `ppr` → `rel`),
+  take the top `k` nodes, and count how many of the task's gold symbols appear there.
+  `tokens_to_first_gold` sums the L1 skeleton sizes (side-DB `l1_chars`, else the checkout)
+  until the first gold node: the reading cost paid before the first useful hit.
+* **Baselines** — the same rows for `bm25` (node-text BM25, no F index needed) and `lexical`
+  (CodeGraph-style lexical entry points), so a recall number is never reported alone.
 * **F0 pool ceiling** — reproduce CodeGraph F0's bounded explore as an *approximation*:
   lexical entry points over the same DB plus a breadth-first walk (depth 3) that skips
   `contains` edges, capped at 200 nodes. Record whether any gold symbol is in that pool
@@ -16,16 +20,20 @@ back to the same lexical entry points, which keeps the bench usable on a bare Co
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from evalh.plugins.indexes.common import codegraph_db as cg
 from evalh.plugins.indexes.multires_v2 import centrality as ce
+from evalh.plugins.indexes.multires_v2 import levels as lv
 from evalh.plugins.indexes.multires_v2 import seeds as sd
 from evalh.plugins.indexes.multires_v2 import spread as sp
 
@@ -33,6 +41,10 @@ TOP = 20
 F0_POOL_CAP = 200
 F0_DEPTH = 3
 F0_ENTRY = 8
+RECALL_5 = 5
+RANKERS = ("f", "bm25", "lexical")
+BM25_K1 = 1.2
+BM25_B = 0.75
 
 # Placeholder selector parameters: Stage-1 fits τ/ρ/β on dev150 (design §13.3a).
 # Until then every τ group is 1 and ρ/β are unremarkable midpoints.
@@ -42,6 +54,15 @@ DEFAULT_BETA = 0.5
 
 _CONTAINS = cg.EDGE_KINDS.index("contains")
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+@dataclass(frozen=True)
+class _Bm25:
+    """Corpus statistics for the lexical baseline, built once per index."""
+
+    docs: list[list[str]]
+    df: dict[str, int]
+    avgdl: float
 
 
 @dataclass
@@ -54,15 +75,27 @@ class Index:
     sym_of_id: dict[str, int]  # F stable_id → node position
     names: dict[str, set[int]]  # symbol name → node positions (name and qualified tail)
     adj: dict[int, list[int]]  # undirected neighbours, `contains` edges excluded
+    l1_chars: dict[int, int] = field(default_factory=dict)  # node position → L1 skeleton chars
+    source_root: Path | None = None  # checkout the index was built from (L1 fallback)
+    _sources: dict[str, tuple[list[str], Any] | None] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _bm25: _Bm25 | None = field(default=None, init=False, repr=False)
 
     def close(self) -> None:
         if self.side is not None:
             self.side.close()
             self.side = None
 
+    def bm25(self) -> _Bm25:
+        """The lazily built lexical-baseline corpus."""
+        if self._bm25 is None:
+            self._bm25 = _bm25_model(self.nodes)
+        return self._bm25
 
-def load_index(db: Path, side: Path | None = None) -> Index:
-    """Load a CodeGraph DB and, when given, the matching F side DB (`symbols` table)."""
+
+def load_index(db: Path, side: Path | None = None, source_root: Path | None = None) -> Index:
+    """Load a CodeGraph DB, the matching F side DB (`symbols`) and a checkout for L1 sizes."""
     con = cg.connect(db)
     nodes = cg.load_nodes(con)
     edges = cg.load_edges(con, nodes)
@@ -76,13 +109,16 @@ def load_index(db: Path, side: Path | None = None) -> Index:
                 names.setdefault(name, set()).add(i)
 
     sym_of_id: dict[str, int] = {}
+    l1_chars: dict[int, int] = {}
     side_con: sqlite3.Connection | None = None
     if side is not None:
         side_con = sqlite3.connect(f"file:{side}?immutable=1", uri=True)
-        for stable_id, node_id in side_con.execute("SELECT stable_id, node_id FROM symbols"):
+        rows = side_con.execute("SELECT stable_id, node_id, l1_chars FROM symbols")
+        for stable_id, node_id, chars in rows:
             position = pos.get(node_id)
             if position is not None:
                 sym_of_id[stable_id] = position
+                l1_chars[position] = int(chars)
 
     adj: dict[int, list[int]] = {}
     keep = edges.kind != _CONTAINS
@@ -90,7 +126,16 @@ def load_index(db: Path, side: Path | None = None) -> Index:
         adj.setdefault(src, []).append(dst)
         adj.setdefault(dst, []).append(src)
 
-    return Index(nodes, edges, side_con, sym_of_id, names, adj)
+    return Index(
+        nodes=nodes,
+        edges=edges,
+        side=side_con,
+        sym_of_id=sym_of_id,
+        names=names,
+        adj=adj,
+        l1_chars=l1_chars,
+        source_root=source_root,
+    )
 
 
 def _tokens(query: str) -> list[str]:
@@ -99,6 +144,100 @@ def _tokens(query: str) -> list[str]:
         out.append(token)
         out.extend(part for part in token.split("_") if len(part) >= 3)
     return out
+
+
+def _bm25_model(nodes: Sequence[cg.Node]) -> _Bm25:
+    """Term counts for the lexical baseline over node text (name, qualified, path, body)."""
+    docs: list[list[str]] = []
+    df: dict[str, int] = {}
+    for node in nodes:
+        text = " ".join(
+            [
+                node.name,
+                *node.qualified_name.split("."),
+                node.file_path,
+                node.signature or "",
+                node.docstring or "",
+            ]
+        )
+        tokens = _tokens(text)
+        docs.append(tokens)
+        for term in set(tokens):
+            df[term] = df.get(term, 0) + 1
+    total = sum(len(d) for d in docs)
+    return _Bm25(docs, df, (total / len(docs)) if docs else 0.0)
+
+
+def bm25_rank(index: Index, query: str, top: int = TOP) -> list[int]:
+    """BM25 baseline over node text: the "no index at all" row of the bench."""
+    terms = sorted(set(_tokens(query)))
+    if not terms:
+        return []
+    model = index.bm25()
+    n = len(model.docs)
+    scores = np.zeros(n)
+    for term in terms:
+        df = model.df.get(term, 0)
+        if not df:
+            continue
+        idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+        for i, doc in enumerate(model.docs):
+            tf = doc.count(term)
+            if tf:
+                norm = tf + BM25_K1 * (1 - BM25_B + BM25_B * len(doc) / model.avgdl)
+                scores[i] += idf * tf * (BM25_K1 + 1) / norm
+    order = np.argsort(-scores, kind="stable")
+    return [int(i) for i in order[:top] if scores[i] > 0]
+
+
+def _read_units(root: Path, rel: str) -> tuple[list[str], Any] | None:
+    """Decoded lines plus the parsed tree for one checkout file, or `None` if unreadable."""
+    try:
+        source = (root / rel).read_bytes()
+    except OSError:
+        return None
+    return source.decode("utf-8", errors="replace").split("\n"), lv.parse(source)
+
+
+def l1_size(index: Index, position: int) -> int | None:
+    """L1 skeleton size in non-whitespace chars: side-DB `l1_chars`, else the checkout."""
+    known = index.l1_chars.get(position)
+    if known is not None:
+        return known
+    if index.source_root is None:
+        return None
+    node = index.nodes[position]
+    if node.file_path not in index._sources:
+        index._sources[node.file_path] = _read_units(index.source_root, node.file_path)
+    entry = index._sources[node.file_path]
+    if entry is None:
+        return None
+    lines, root = entry
+    r0, r1 = node.start_line - 1, node.end_line - 1
+    if r0 < 0 or r1 < r0 or r1 >= len(lines):
+        return None
+    try:
+        text = lv.skeleton(root, lines, r0, r1)
+    except (IndexError, ValueError):
+        return None
+    return lv.nws(text.split("\n"))
+
+
+def tokens_to_first_gold(
+    index: Index, ranked: Sequence[int], gold: Sequence[str], names: Mapping[str, set[int]]
+) -> int | None:
+    """L1 chars delivered in rank order up to the first gold node; `None` when unreached."""
+    if not gold:
+        return None
+    total = 0
+    for position in ranked:
+        size = l1_size(index, position)
+        if size is None:
+            return None
+        total += size
+        if any(position in names.get(g, ()) for g in gold):
+            return total
+    return None
 
 
 def lexical_entry(nodes: Sequence[cg.Node], query: str, k: int = F0_ENTRY) -> list[int]:
@@ -179,6 +318,16 @@ class Bench:
         order = np.argsort(-rel, kind="stable")
         return [int(i) for i in order[:top] if rel[i] > 0]
 
+    def rank(self, ranker: str, query: str, dense: Sequence[str] = (), top: int = TOP) -> list[int]:
+        """Top-`top` node positions from one of `RANKERS` (`f`, `bm25`, `lexical`)."""
+        if ranker == "f":
+            return self.rank_f(query, dense, top)
+        if ranker == "bm25":
+            return bm25_rank(self.index, query, top)
+        if ranker == "lexical":
+            return lexical_entry(self.index.nodes, query, top)
+        raise ValueError(f"unknown ranker {ranker!r}; expected one of {RANKERS}")
+
     def f0_pool(
         self,
         query: str,
@@ -196,8 +345,11 @@ class Bench:
         query: str,
         query_set: str = "issue",
         dense: Sequence[str] = (),
+        ranker: str = "f",
     ) -> RecallRow:
-        return run_task(self, task_id, gold_symbols, query, query_set=query_set, dense=dense)
+        return run_task(
+            self, task_id, gold_symbols, query, query_set=query_set, dense=dense, ranker=ranker
+        )
 
 
 def f0_pool(index: Index, query: str, *, entry: int, depth: int, cap: int) -> set[int]:
@@ -245,6 +397,11 @@ class RecallRow:
     ranked_hits: list[str]
     f0_hits: list[str]
     f0_pool_size: int
+    ranker: str = "f"
+    recall_hits_5: int = 0
+    recall_at_5: float = 0.0
+    ttfg_chars: int | None = None
+    elapsed_ms: float = 0.0
 
     @property
     def f0_any_hit(self) -> bool:
@@ -258,9 +415,13 @@ def run_task(
     query: str,
     query_set: str = "issue",
     dense: Sequence[str] = (),
+    ranker: str = "f",
 ) -> RecallRow:
-    ranked = bench.rank_f(query, dense)
+    started = time.perf_counter()
+    ranked = bench.rank(ranker, query, dense)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
     hits, gold = recall_at_k(ranked, gold_symbols, bench.index.names)
+    hits_5, _ = recall_at_k(ranked, gold_symbols, bench.index.names, k=RECALL_5)
     pool = bench.f0_pool(query)
     return RecallRow(
         task_id=task_id,
@@ -272,4 +433,9 @@ def run_task(
         ranked_hits=hits,
         f0_hits=gold_in_pool(pool, gold_symbols, bench.index.names),
         f0_pool_size=len(pool),
+        ranker=ranker,
+        recall_hits_5=len(hits_5),
+        recall_at_5=(len(hits_5) / gold) if gold else 0.0,
+        ttfg_chars=tokens_to_first_gold(bench.index, ranked, gold_symbols, bench.index.names),
+        elapsed_ms=elapsed_ms,
     )

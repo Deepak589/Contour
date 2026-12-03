@@ -1,9 +1,12 @@
 """Tests for the offline recall bench (`evalh/plugins/indexes/recall`, S3-4 prep)."""
 
+import sqlite3
 from pathlib import Path
 
+import pytest
 from cg_fixture import make_db
 
+from evalh.plugins.indexes.multires_v2 import sidedb
 from evalh.plugins.indexes.recall import bench
 from evalh.plugins.indexes.recall.queries import agent_queries, issue_query
 
@@ -113,3 +116,82 @@ def test_query_helpers(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert agent_queries([log]) == ["find parse_header", "alpha", "beta", "gamma"]
+
+
+_SIDE = [("s0", "n1", 100), ("s1", "n2", 250), ("s2", "n3", 50), ("s3", "n4", 10)]
+
+
+def _side_db(path: Path, rows: list[tuple[str, str, int]]) -> Path:
+    """Minimal F side DB: the `symbols` rows `load_index` reads (schema: `sidedb.SCHEMA`)."""
+    con = sqlite3.connect(path)
+    con.executescript(sidedb.SCHEMA)
+    for stable_id, node_id, l1_chars in rows:
+        con.execute(
+            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                stable_id,
+                node_id,
+                "pkg/mod.py",
+                "function",
+                "x",
+                "pkg.mod.x",
+                0,
+                1,
+                2,
+                "h",
+                0,
+                "",
+                l1_chars,
+            ),
+        )
+    con.commit()
+    con.close()
+    return path
+
+
+def test_l1_size_prefers_the_side_db(tmp_path: Path) -> None:
+    index = bench.load_index(_db(tmp_path), _side_db(tmp_path / "side.db", _SIDE))
+    try:
+        assert bench.l1_size(index, 1) == 250
+        index.l1_chars.clear()
+        assert bench.l1_size(index, 1) is None  # no side DB row and no checkout
+    finally:
+        index.close()
+
+
+def test_tokens_to_first_gold_sums_l1_chars(tmp_path: Path) -> None:
+    index = bench.load_index(_db(tmp_path), _side_db(tmp_path / "side.db", _SIDE))
+    try:
+        names = index.names
+        assert bench.tokens_to_first_gold(index, [0, 2, 1], ["parse_header"], names) == 400
+        assert bench.tokens_to_first_gold(index, [0, 2], ["parse_header"], names) is None
+        assert bench.tokens_to_first_gold(index, [1], [], names) is None
+    finally:
+        index.close()
+
+
+def test_rank_dispatch_and_baselines(tmp_path: Path) -> None:
+    index = bench.load_index(_db(tmp_path))
+    try:
+        b = bench.Bench(index)
+        assert b.rank("lexical", "deep_only")[0] == 3
+        assert b.rank("bm25", "parse_header")[0] == 1
+        with pytest.raises(ValueError):
+            b.rank("nope", "anything")
+    finally:
+        index.close()
+
+
+def test_run_task_ranker_and_ttfg(tmp_path: Path) -> None:
+    index = bench.load_index(_db(tmp_path), _side_db(tmp_path / "side.db", _SIDE))
+    try:
+        b = bench.Bench(index)
+        row = b.run_task("t1", ["deep_only"], "deep_only", "issue", ranker="lexical")
+        assert row.ranker == "lexical"
+        assert row.recall_hits_5 == 1 and row.recall_at_5 == 1.0
+        assert row.ttfg_chars == 10  # deep_only is rank 1 and its L1 is 10 chars
+        assert row.elapsed_ms >= 0.0
+        plain = b.run_task("t2", ["deep_only"], "deep_only", "issue")
+        assert plain.ranker == "f" and plain.ttfg_chars is None
+    finally:
+        index.close()

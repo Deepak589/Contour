@@ -179,6 +179,37 @@ reopened by the step 3 numbers below. Trees must be extracted with `git -c core.
    on Linux `core.autocrlf` is unset, so the tree is LF and the path separator is `/`. Don't build Windows-hosted
    `dev150` indexes until LF is pinned (`-c core.autocrlf=false`). Nothing pushed; merge waits on an explicit
    user go-ahead.
+8. Approved merge: Track R Step-0 deltas + R1 anchor routing (2026-12-02, code done, analysis first).
+   Owner B has **no index implementation on any branch**: `evalh/plugins/indexes/` holds 16 files here and 0 on
+   `dev-D`, `main`, `codeindexing`, `evalharness`. His artefact is the uncommitted proposal
+   `docs/index_research_plan.md` (Track R: history-calibrated, anchor-routed retrieval), which builds on this branch.
+   "Both approaches" therefore compared as this branch's F core vs his written plan; the good parts merged as
+   extensions (`yes let's go with the recommended merge`):
+   - `recall/bench.py`: ranker sweep — `RANKERS = ("f", "bm25", "lexical")` (bm25 = node-text BM25, lexical =
+     CodeGraph-style entry points, both "no F index" baselines), `Bench.rank(ranker, …)`, and `RecallRow` gains
+     `ranker`, `recall_hits_5`/`recall_at_5` (k=5), `ttfg_chars` (L1 chars delivered to the first gold node — side-DB
+     `l1_chars`, else the checkout via `levels.skeleton`) and `elapsed_ms`. `load_index(db, side, source_root)`.
+   - `scripts/s0_4_recall.py`: `--source-root` (default inferred from `<tree>/.codegraph/codegraph.db`) and
+     `--no-baselines`; the summary groups query_set → ranker with macro/micro recall@5 and @20, ttfg, F0-ceiling
+     stats, p50/p95 ms (nearest-rank) and `l1_source`/`rankers` provenance. `n_selected` counts tasks, not rows.
+   - `multires_v2/anchors.py` (R1, proposal-gated): typed anchors (`frame`/`quoted`/`ident`/`path`/`prose`) each get
+     their own ranker lists and a weighted RRF (`DEFAULT_ANCHOR_WEIGHTS` = unfitted placeholders, to be fitted on
+     dev150 only at gate R-G). Exactness guarantee: a query with no typed anchor returns `seeds.seeds` unchanged,
+     so R1 can only act where it has evidence. Stays out of studied runs until R-G and an ADDONS.md proposal.
+   Tests: `tests/test_recall_bench.py` +4 (side-DB L1, ttfg sums, rank dispatch/unknown ranker, ranker+ttfg row) and
+   new `tests/test_anchor_seeds.py` (parse kinds, fallback equality with `sd.seeds`, frame pinning, Hypothesis
+   property at unit weights). Checks at HEAD: ruff ✓, `ruff format --check` ✓ (52 files), mypy ✓ (32 files), pytest
+   **91 passed, 1 failed, 6 deselected** — the single failure is dev-D's Windows-only `tests/test_repos.py:66`
+   (item 7), unchanged by this work.
+   Diagnostic run (only built index: Django `1860f0a3f4`, db sha256 `cb5e225d…`; dev150 slice
+   `pytest-dev/pytest`, 16 tasks / 27 gold, label `…-warm`): **f / bm25 / lexical all recall@20 0.0**, macro and
+   micro, F0 any-gold rate 0.0, mean F0 pool 200.0 — pytest gold symbols are absent from a Django graph, so this is
+   machinery only. p50 2.4 / 2.6 / 2.1 s and p95 7.6 / 4.6 / 7.1 s are **not** study latencies: this Windows box is a
+   build host only, and with no side DB the seed path runs the pure-Python `lexical_entry` over 62,854 nodes on
+   every query, which dominates the timing. S0-5 stays the performance reference.
+   Deferred (need sign-off, rule 8, or gate R-G): R2 co-change edges, R3 fix-proneness bias, R4 history-supervised
+   fitting, R5 precise scip call edges, R6 cross-encoder reranker. Open: whether to fix B's dev-D Windows
+   CRLF/path-separator defects here or hand them to B.
 
 ---
 
