@@ -140,3 +140,70 @@ def test_chunks_tile_body_exactly_once(body: list[str], cap: int) -> None:
     for s, e in rows:
         if levels.nws(split[s : e + 1]) > cap:
             assert sum(1 for line in split[s : e + 1] if line.strip()) == 1
+
+
+SRC_NESTED = '''\
+class Bar:
+    """A bar."""
+
+    x = 1
+
+    @property
+    def m(self):
+        return self.x
+
+    y = 2
+'''
+
+
+def _chunk_rows(side: Path) -> dict[str, set[int]]:
+    import sqlite3
+
+    con = sqlite3.connect(side)
+    rows = con.execute(
+        "SELECT s.qualified_name, c.start_line, c.end_line FROM chunks c"
+        " JOIN symbols s USING (stable_id)"
+    ).fetchall()
+    con.close()
+    out: dict[str, set[int]] = {}
+    for q, a, b in rows:
+        out.setdefault(q, set()).update(range(a, b + 1))
+    return out
+
+
+def test_class_l2_excludes_nested_defs(tmp_path: Path) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "a.py").write_text(SRC_NESTED, encoding="utf-8", newline="\n")
+    nodes = [
+        ("id_bar", "class", "Bar", "a.Bar", "a.py", 1, 10, None, None),
+        ("id_m", "method", "m", "a.Bar.m", "a.py", 7, 8, None, None),  # CodeGraph: `def` line
+    ]
+    side = tmp_path / "side.db"
+    sidedb.build(make_db(tmp_path / "cg.db", nodes, edges=[]), tree, side)
+    rows = _chunk_rows(side)
+    assert rows["a.Bar.m"] == {7, 8}
+    assert rows["a.Bar"].isdisjoint({6, 7, 8})  # method and its decorator are not in Bar's L2
+    assert {1, 4, 10} <= rows["a.Bar"]  # header and class attributes on both sides stay
+
+
+def test_cap_is_recorded_and_keys_the_cache(tmp_path: Path) -> None:
+    import sqlite3
+
+    cache = tmp_path / "cache.db"
+    small = _build(tmp_path, SRC_V1, "s", cache=cache)  # default cap
+    tree, db = tmp_path / "tree_s", tmp_path / "cg_s.db"
+    counts = sidedb.build(db, tree, tmp_path / "side_t.db", cache, cap=1)
+    assert counts["cache_hits"] == 0  # a different cap must not reuse cached units
+    for side, cap in ((small, levels.CHUNK_CAP), (tmp_path / "side_t.db", 1)):
+        con = sqlite3.connect(side)
+        assert con.execute("SELECT value FROM meta WHERE key = 'chunk_cap'").fetchone() == (
+            str(cap),
+        )
+        con.close()
+    n = {}
+    for side in (small, tmp_path / "side_t.db"):
+        con = sqlite3.connect(side)
+        n[side] = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        con.close()
+    assert n[tmp_path / "side_t.db"] > n[small]  # cap 1 splits every statement apart

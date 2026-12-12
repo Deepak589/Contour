@@ -79,6 +79,33 @@ def _first_def(node: Node, r0: int, r1: int) -> Node | None:
     return None
 
 
+def decorated_start(root: Node, lines: list[str], r0: int, r1: int) -> int:
+    """First row of the def/class at rows r0..r1, decorators included (CodeGraph: `def` row)."""
+    d = _first_def(covering(root, lines, r0, r1), r0, r1)
+    if d is None or d.parent is None or d.parent.type != "decorated_definition":
+        return r0
+    return min(r0, d.parent.start_point.row)
+
+
+def body_chunks(
+    root: Node, lines: list[str], r0: int, r1: int, holes: list[tuple[int, int]], cap: int
+) -> list[tuple[int, int]]:
+    """L2 chunks for rows r0..r1 minus `holes` (rows of nested defs/classes, which are their own
+    symbols), so each source row lands in at most one symbol's L2. Blank-only gaps are dropped."""
+    segs, cur = [], r0
+    for h0, h1 in sorted(holes):
+        if h0 > cur:
+            segs.append((cur, h0 - 1))
+        cur = max(cur, h1 + 1)
+    if cur <= r1:
+        segs.append((cur, r1))
+    out: list[tuple[int, int]] = []
+    for s, e in segs:
+        if nws(lines[s : e + 1]):
+            out += chunks(covering(root, lines, s, e), s, e, lines, cap)
+    return out
+
+
 def _colon_row(d: Node) -> int:
     body = d.child_by_field_name("body")
     colons = [c.end_point.row for c in d.children if c.type == ":"]

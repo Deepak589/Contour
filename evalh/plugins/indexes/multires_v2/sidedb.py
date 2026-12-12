@@ -2,16 +2,21 @@
 
     symbols: stable_id, node_id, file, kind, name, qualified_name, ordinal, lines, body_hash,
              handle_chars, l1, l1_chars
-    chunks:  stable_id, ord, lines, chunk_hash, chars  (L2; text is read from the checkout)
+    chunks:  stable_id, ord, lines, chunk_hash, chars  (L2; text is read from the checkout;
+             rows of nested defs/classes belong to those symbols, not to their parent)
     files:   path, CodeGraph file node_id, content_hash (NULL for files with no symbols)
     fts:     FTS5 over split identifiers, signature, docstring, string literals (§13.1)
+    meta:    build parameters (`chunk_cap`)
 
 Per-file build cache: a per-repo SQLite keyed by the file's bytes and its CodeGraph node ranges,
 so a file unchanged between commits is not re-parsed.
+
+    python -m evalh.plugins.indexes.multires_v2.sidedb CODEGRAPH_DB TREE OUT [--cap N] [--cache C]
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -24,6 +29,8 @@ from evalh.plugins.indexes.common import codegraph_db as cg
 from evalh.plugins.indexes.multires_v2 import ids, levels
 
 UNIT_KINDS = frozenset({"class", "function", "method", "variable", "constant"})
+DEF_KINDS = frozenset({"class", "function", "method"})  # nested ones are cut out of the parent's L2
+CACHE_VERSION = 2  # bump when file_units output changes, or stale cache rows are reused
 
 SCHEMA = """
 CREATE TABLE symbols (
@@ -41,6 +48,7 @@ CREATE INDEX symbols_name ON symbols (name COLLATE NOCASE);
 CREATE INDEX symbols_file ON symbols (file);
 CREATE TABLE files (path TEXT PRIMARY KEY, node_id TEXT, content_hash TEXT);
 CREATE VIRTUAL TABLE fts USING fts5(ident, signature, docstring, literals, stable_id UNINDEXED);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 _CACHE_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS file_units (key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
@@ -52,19 +60,27 @@ def split_ident(name: str) -> str:
     return " ".join(re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", name)).lower()
 
 
-def file_units(path: str, source: bytes, nodes: list[cg.Node]) -> list[dict[str, Any]]:
-    """Units for one file's symbol nodes (line order). Depends only on `path`, `source`, `nodes`."""
+def file_units(
+    path: str, source: bytes, nodes: list[cg.Node], cap: int = levels.CHUNK_CAP
+) -> list[dict[str, Any]]:
+    """Units for one file's symbol nodes (line order). Depends only on the arguments."""
     lines = source.decode("utf-8", errors="replace").split("\n")
     root = levels.parse(source)
     keys = [(path, n.kind, n.qualified_name) for n in nodes]
     literals = levels.literals_by_symbol(root, [(n.start_line - 1, n.end_line - 1) for n in nodes])
+    defs = [
+        (levels.decorated_start(root, lines, n.start_line - 1, n.end_line - 1), n.end_line - 1, n)
+        for n in nodes
+        if n.kind in DEF_KINDS
+    ]
     out = []
     for n, ordinal, lits in zip(nodes, ids.ordinals(keys), literals, strict=True):
         r0, r1 = n.start_line - 1, min(n.end_line, len(lines)) - 1
         sid = ids.stable_id(path, n.kind, n.qualified_name, ordinal)
         bhash = ids.body_hash("\n".join(lines[r0 : r1 + 1]))
         l1 = levels.skeleton(root, lines, r0, r1)
-        chunk_rows = levels.chunks(levels.covering(root, lines, r0, r1), r0, r1, lines)
+        holes = [(d0, d1) for d0, d1, d in defs if d is not n and r0 < d0 and d1 <= r1]
+        chunk_rows = levels.body_chunks(root, lines, r0, r1, holes, cap)
         out.append(
             {
                 "stable_id": sid,
@@ -84,7 +100,13 @@ def file_units(path: str, source: bytes, nodes: list[cg.Node]) -> list[dict[str,
     return out
 
 
-def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> dict[str, int]:
+def build(
+    codegraph: Path,
+    tree: Path,
+    out: Path,
+    cache: Path | None = None,
+    cap: int = levels.CHUNK_CAP,
+) -> dict[str, int]:
     """Write the side DB for checkout `tree` indexed by `codegraph`. Returns counts."""
     if out.exists():
         raise FileExistsError(out)  # side DBs are per commit; never overwrite one in place
@@ -113,7 +135,7 @@ def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> 
             spans = [
                 (n.kind, n.qualified_name, n.name, n.start_line, n.end_line) for n in file_nodes
             ]
-            key = ids.body_hash(json.dumps([path, chash, spans]))
+            key = ids.body_hash(json.dumps([CACHE_VERSION, cap, path, chash, spans]))
             row = (
                 cc.execute("SELECT payload FROM file_units WHERE key = ?", (key,)).fetchone()
                 if cc
@@ -122,7 +144,7 @@ def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> 
             if row:
                 units, hits = json.loads(row[0]), hits + 1
             else:
-                units = file_units(path, source, file_nodes)
+                units = file_units(path, source, file_nodes, cap)
                 if cc:
                     cc.execute("INSERT INTO file_units VALUES (?, ?)", (key, json.dumps(units)))
             db.execute("INSERT INTO files VALUES (?, ?, ?)", (path, file_node.get(path), chash))
@@ -160,6 +182,7 @@ def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> 
                     [(u["stable_id"], i, *c) for i, c in enumerate(u["chunks"])],
                 )
         db.executemany("INSERT OR IGNORE INTO files VALUES (?, ?, NULL)", sorted(file_node.items()))
+        db.execute("INSERT INTO meta VALUES ('chunk_cap', ?)", (str(cap),))
         db.commit()
         counts = {
             "files": len(by_file),
@@ -174,3 +197,18 @@ def build(codegraph: Path, tree: Path, out: Path, cache: Path | None = None) -> 
         cc.commit()
         cc.close()
     return counts
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Build F's side DB for one (repo, commit).")
+    p.add_argument("codegraph", type=Path, help="CodeGraph's codegraph.db (opened read-only)")
+    p.add_argument("tree", type=Path, help="checkout the index was built from")
+    p.add_argument("out", type=Path, help="side DB to write (must not exist)")
+    p.add_argument("--cap", type=int, default=levels.CHUNK_CAP, help="L2 cap, non-whitespace chars")
+    p.add_argument("--cache", type=Path, help="per-repo build cache")
+    a = p.parse_args()
+    print(json.dumps(build(a.codegraph, a.tree, a.out, a.cache, a.cap)))
+
+
+if __name__ == "__main__":
+    main()
