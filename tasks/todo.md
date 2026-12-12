@@ -1,3 +1,35 @@
+# S3-1 port: B's side-DB fixes onto A's `multires_v2` (owner B, 2026-12-12)
+
+B's earlier side DB (`s3-1`, `6c182ff`) was dropped for A's. What it did better is ported here.
+Touches A's `levels.py` / `sidedb.py`: **A to review before this reaches `dev-D`.**
+
+## Steps
+1. L2 cuts out nested defs/classes (with their decorators), so a row is in at most one symbol's L2.
+   Reason: §13.3 zeroes a chunk "already held" by hash; overlapping class/method chunks have different
+   hashes, so held lines were sent again. Cache key gets `CACHE_VERSION` + cap → verify: new test.
+2. `build(..., cap=)` + `meta(chunk_cap)` table → verify: test (recorded; cap change misses the cache).
+3. CLI `python -m evalh.plugins.indexes.multires_v2.sidedb CODEGRAPH_DB TREE OUT [--cap N] [--cache C]` → verify: run.
+4. Real builds, before (A's code) vs after → verify: counts below; `codegraph.db` SHA-256 unchanged.
+5. `just check` → verify: green.
+
+## Results (2026-12-12, Mac arm64, no cache)
+Steps 1–5 done. `just check` 94 passed. CLI on Django with `--cap 600`: 63,185 chunks, `meta.chunk_cap = 600`.
+
+| Repo | Symbols | Chunks before → after | L2 chars before → after | Build after | Side DB |
+|---|---|---|---|---|---|
+| django `1860f0a3f4` | 47,355 | 64,363 → 53,651 | 35.3 M → 18.4 M (−48%) | 3.4 s | 39 MB |
+| home-assistant `376e7e9618` | 210,205 | 264,324 → 246,100 | 148.4 M → 119.3 M (−20%) | 22.6 s | 224 MB |
+
+Django rows in more than one symbol's L2: before 375,616, after 0. Rows in any L2 fell 486,748 → 451,356:
+blank-only gaps between members and nested-def decorator rows (those are in the def's L1) are no longer chunked.
+`codegraph.db` SHA-256 unchanged on both, no `-wal`. Both repos are `test_core` repos: offline build only, no LLM call.
+
+## Not ported (decided 2026-12-12)
+- stdlib `ast`: tree-sitter parses 3.13/3.14 syntax (`ast` fell back on ~5% of home-assistant).
+- Decorators in the body hash: changes hash meaning; raise with A.
+
+---
+
 # S1-5 Repo cache, checkouts, runner image, container lifecycle (owner B, Sprint 1)
 
 Goal (§16 S1-5, WP3): give every run a pinned, read-only checkout of the task's `base_commit` (or stale commit)
