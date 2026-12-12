@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -24,6 +25,7 @@ from evalh.infra.sandbox.docker_env import (
     container_name,
     tool_container,
 )
+from evalh.plugins.indexes.codegraph_v1 import build_index, open_f0
 from evalh.plugins.tools.mcp_toolset import open_toolset
 
 pytestmark = [
@@ -217,3 +219,65 @@ async def test_shared_tools_server_in_container(indexed: tuple[Path, Path]) -> N
             hidden = await ts.call("read_file", {"path": ".codegraph/codegraph.db"})
             assert hidden.startswith("Error:")
     assert sha(db) == before
+
+
+def _fn(name: str, calls: str = "") -> str:
+    body = "".join(f"    x = x + {j}  # {name} {j}\n" for j in range(12))
+    return f"def {name}(x):\n{body}{calls}    return x\n\n\n"
+
+
+# Three files, so dedup can't hit upstream's "never all back-references" fallback,
+# and bodies over 8 lines (EXPLORE_DEDUP.MIN_COVERED_LINES).
+F0_FILES = {
+    "alpha.py": _fn("alpha_load") + _fn("alpha_parse"),
+    "beta.py": "from alpha import alpha_parse\n\n\n"
+    + _fn("beta_check", "    x = alpha_parse(x)\n")
+    + _fn("beta_fix"),
+    "gamma.py": "from beta import beta_check\n\n\n" + _fn("gamma_run", "    x = beta_check(x)\n"),
+}
+
+
+@pytest.fixture(scope="module")
+def f0_index(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """S1-7: index built by `build_index` with the tree mounted read-only."""
+    root = tmp_path_factory.mktemp("f0")
+    tree = root / "tree"
+    (tree / ".codegraph").mkdir(parents=True)
+    for name, src in F0_FILES.items():
+        (tree / name).write_text(src)
+    os.chmod(tree, 0o555)  # host-side too: build must not write into the tree
+    try:
+        db = build_index(tree, root / "idx" / "codegraph.db")
+    finally:
+        os.chmod(tree, 0o755)
+    assert sorted(p.name for p in tree.iterdir()) == [".codegraph", *sorted(F0_FILES)]
+    assert not any((tree / ".codegraph").iterdir())
+    return tree, db
+
+
+async def test_f0_tool_surface_and_upstream_text(f0_index: tuple[Path, Path]) -> None:
+    tree, db = f0_index
+    before = sha(db)
+    async with open_f0(rid(), tree, db) as ts:
+        assert {s.name for s in ts.specs()} == {"codegraph_explore", "read_file"}
+        assert ts.instructions and ts.instructions[0].startswith("# Codegraph")
+        assert "def alpha_parse" in await ts.call("codegraph_explore", {"query": "alpha_parse"})
+        assert "def gamma_run" in await ts.call("read_file", {"path": "gamma.py"})
+    assert sha(db) == before
+    assert not list(db.parent.glob("codegraph.db-*"))
+
+
+async def _two_calls(tree: Path, db: Path, dedup: bool) -> tuple[str, str]:
+    async with open_f0(rid(), tree, db, dedup=dedup, extra=()) as ts:
+        first = await ts.call("codegraph_explore", {"query": "alpha_parse beta_check"})
+        second = await ts.call("codegraph_explore", {"query": "gamma_run beta_check alpha_parse"})
+        return first, second
+
+
+async def test_f0_dedup_flag(f0_index: tuple[Path, Path]) -> None:
+    tree, db = f0_index
+    off1, off2 = await _two_calls(tree, db, dedup=False)
+    on1, on2 = await _two_calls(tree, db, dedup=True)
+    assert on1 == off1  # first call of a session is never deduped
+    assert len(on2) < len(off2)  # repeat source is replaced by a pointer
+    assert "Already sent earlier" in on2 and "Already sent earlier" not in off2

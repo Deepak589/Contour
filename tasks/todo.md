@@ -1,3 +1,47 @@
+# S1-7 F0 adapter (owner B, 2026-12-12)
+
+Goal (§16 S1-7): F0 = unmodified CodeGraph `f72c9d2` (v1.6.2): build, launch, dedup flag, upstream text.
+Acceptance: one real task via MCP. Branch `s1-7` (from `s1-6b`).
+
+## Steps
+1. `docker_env`: `env=` → `-e K=V` (sorted, before the image) → verify: unit test.
+2. `plugins/indexes/codegraph_v1.py`: `build_index(tree, out_db)` (upstream `codegraph init`, tree `:ro`, DB written
+   outside the tree, refuses overwrite); `open_f0(run_id, tree, db, dedup=, tools=, extra=("read_file",))` = F0
+   container + shared-tools container → one `McpToolSet`. Direct mode (`CODEGRAPH_NO_DAEMON=1`). Defaults = upstream
+   defaults: no dedup, no `CODEGRAPH_MCP_TOOLS` (→ `codegraph_explore` only) → verify: unit tests.
+3. Docker tests (toy, 3 files): tools = {`codegraph_explore`, `read_file`}; upstream instructions passed through;
+   DB SHA unchanged, no WAL; build leaves the tree untouched; dedup on → repeat call shorter + "Already sent
+   earlier" → verify: `just test-docker`.
+4. Real task, no LLM → verify: numbers below.
+5. `just check` + `just test-docker` → verify: green.
+
+## Results (2026-12-12, Mac arm64)
+Steps 1–5 done. `just check` 119 passed; `just test-docker` 9 passed (runner image rebuilt, same tag `s1-6`).
+
+Real task `python-attrs__attrs-1253` (dev150 repo, not in `test_ids`), tree `python-attrs__attrs-82a14627fd`
+(51 `.py`). Index: 1.1 s, 5.0 MB at `$EVALH_CACHE/indexes/codegraph_v1/<tree>/codegraph.db`. Query 1 = issue text
+(`issue_query`), query 2 = gold symbol names, then `read_file` on the gold file.
+
+| | tools | instructions | explore 1 | explore 2 | gold file / symbol in explore 1 | DB unchanged |
+|---|---|---|---|---|---|---|
+| F0 | explore, read_file | 6,718 ch | 16,835 ch | 13,545 ch | ✓ / ✓ | ✓ |
+| F0+dedup | same | same | 16,835 ch | **14,102 ch** (pointer shown) | ✓ / ✓ | ✓ |
+
+Findings:
+- Upstream server instructions alone are 6,718 chars (~1.7K tokens) in every F0 prompt. Logged as prompt overhead (§12).
+- **Dedup made the repeat call 4% longer here**: pointer text cost more than the source it replaced. On the toy it
+  saved 32%. F0+dedup is not automatically cheaper than F0; S2-7 measures it.
+- Dedup never fires if every file in a reply was already sent: upstream restores the top file
+  (`suppressedFallback`, `tools.ts`), so a one-file repo shows no dedup.
+
+## Deferred
+- `check_exit` on server exit (MCP SDK hides the code) — with A's runner.
+- Record `dedup` / `CODEGRAPH_MCP_TOOLS` in the run config hash — A's `RunConfig`. Flag to A.
+- Full agent run on this task (G0.5) — needs A's loop (S1-2).
+- Index path convention `indexes/codegraph_v1/<tree>/` — formalise in S2-4.
+
+---
+
 # S1-6 Tool layer (owner B, 2026-12-02)
 
 Goal (§16 S1-6): `McpToolSet` + decorators; A–E server skeleton; `grep_read`. Acceptance: contract tests.

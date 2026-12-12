@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import re
 import subprocess
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -56,6 +56,7 @@ def docker_argv(
     *,
     index_db: Path | None = None,
     image: str = RUNNER_IMAGE,
+    env: Mapping[str, str] | None = None,
     cpus: float = 2,
     memory: str = "4g",
 ) -> list[str]:
@@ -65,6 +66,8 @@ def docker_argv(
     argv += ["--network", "none", f"--cpus={cpus}", f"--memory={memory}"]
     argv += ["-v", f"{tree.resolve()}:/repo:ro"]
     argv += ["--tmpfs", "/repo/.codegraph", "--tmpfs", "/tmp"]
+    for k, v in sorted((env or {}).items()):
+        argv += ["-e", f"{k}={v}"]
     if index_db is not None:
         argv += ["-v", f"{index_db.resolve()}:/repo/.codegraph/codegraph.db:ro"]
     return [*argv, image, *command]
@@ -87,12 +90,13 @@ async def tool_container(
     *,
     index_db: Path | None = None,
     image: str = RUNNER_IMAGE,
+    env: Mapping[str, str] | None = None,
 ) -> AsyncIterator[list[str]]:
     """Yield the argv to spawn; `docker rm -f` on exit, including on error and cancel.
 
     Raises InfraError before yielding if the Docker daemon is unreachable.
     """
-    argv = docker_argv(run_id, tree, command, index_db=index_db, image=image)
+    argv = docker_argv(run_id, tree, command, index_db=index_db, image=image, env=env)
     # ponytail: daemon dying mid-run exits 1 and is tagged agent; add stderr match if seen.
     if not await asyncio.to_thread(_daemon_ok):
         raise InfraError("Docker daemon unreachable")
