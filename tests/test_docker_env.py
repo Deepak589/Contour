@@ -114,3 +114,9 @@ async def test_daemon_down_is_infra(
         async with tool_container("dd", tmp_path, CMD):
             pytest.fail("must not yield when the daemon is down")
     assert removed == []  # nothing was started
+
+
+def test_env_flags_before_image(tmp_path: Path) -> None:
+    argv = docker_argv("r1", tmp_path, CMD, env={"B": "2", "A": "1"})
+    assert ("-e", "A=1") in pairs(argv) and ("-e", "B=2") in pairs(argv)
+    assert argv.index("-e") < argv.index(docker_env.RUNNER_IMAGE)
