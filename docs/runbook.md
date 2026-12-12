@@ -10,7 +10,7 @@ Build CodeGraph first; the runner image is built on top of it. Both for arm64 (m
 
 ```bash
 docker build --platform linux/arm64,linux/amd64 -t evalh/codegraph:f72c9d2 docker/codegraph
-docker build --platform linux/arm64,linux/amd64 -t evalh/runner:s1-5 docker/runner
+docker build --platform linux/arm64,linux/amd64 -f docker/runner/Dockerfile -t evalh/runner:s1-6 .
 ```
 
 Without the containerd store, drop `--platform` to build for your own machine only.
@@ -19,7 +19,7 @@ Check (both arches; output: Python 3.12.14, ripgrep 13.0.0, 1.6.2, aarch64/x86_6
 
 ```bash
 for p in linux/arm64 linux/amd64; do
-  docker run --rm --network none --platform $p evalh/runner:s1-5 \
+  docker run --rm --network none --platform $p evalh/runner:s1-6 \
     sh -c 'python3.12 --version; rg --version | head -1; codegraph --version; uname -m'
 done
 ```
@@ -56,7 +56,7 @@ docker rm -f $(docker ps -aq --filter name=evalh-)   # remove
 
 ```bash
 just check         # lint + types + unit tests; no Docker, no API. Same as CI.
-just test-docker   # real-container acceptance (needs evalh/runner:s1-5): no network,
+just test-docker   # real-container acceptance (needs evalh/runner:s1-6): no network,
                    # /repo read-only, no .git, index DB unchanged after an MCP session,
                    # no container left after an error. ~2 s.
 just smoke         # live Mistral call, a few cents. Needs MISTRAL_API_KEY in .env.

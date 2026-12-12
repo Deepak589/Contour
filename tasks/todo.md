@@ -1,3 +1,36 @@
+# S1-6 Tool layer (owner B, 2026-12-02)
+
+Goal (§16 S1-6): `McpToolSet` + decorators; A–E server skeleton; `grep_read`. Acceptance: contract tests.
+Decision (user, 2026-12-02): **one shared tools server** (`grep` + `read_file`) runs next to every variant's
+index server; the harness merges both servers' tools. A = shared server only. Same `read_file` code everywhere (rule 6).
+
+## Steps
+1. `core/interfaces.py`: add `ToolSet` protocol (`specs()`, `call()`), as §5 → verify: mypy. **Shared file: flag to A.**
+2. `plugins/indexes/grep_read.py`: `RepoTools(root)`: `grep` (ripgrep, 100 matches, 300 chars/line, sorted, `.codegraph`
+   hidden) and `read_file` (numbered, ≤ 300 lines, no escape from root, `.codegraph` blocked) → verify: unit tests.
+3. `plugins/indexes/server.py`: MCP stdio server, `--root`, `--tools grep,read_file` (B–E tools register here later)
+   → verify: lists valid schemas.
+4. `plugins/tools/mcp_toolset.py`: `open_toolset(argvs)` → `McpToolSet` over N stdio servers; duplicate tool name →
+   error; keeps server `instructions` (needed for F0 in S1-7) → verify: contract test with 2 local servers.
+5. `plugins/tools/decorators.py`: `OutputCap` only → verify: unit test.
+6. Runner image: add `mcp` (pinned from `uv.lock`) + `evalh` code; tag `evalh/runner:s1-6` → verify: docker test runs the
+   shared server in a real container (no network, read-only).
+7. `just check` + `just test-docker` → verify: green.
+
+## Results (2026-12-02)
+Steps 1–7 done. `just check` 69 passed; `just test-docker` 7 passed. Image `evalh/runner:s1-6` (arm64 + amd64,
+both start the server). Found and fixed: the MCP SDK wraps errors raised inside a session in an ExceptionGroup,
+which would hide `InfraError` from the runner; `open_toolset` unwraps single errors (test added).
+
+## Deferred
+- `BudgetGuard`, `RecordingTool`: need A's `Budget` / `Trajectory` (S1-1). Add when they exist.
+- Calling `check_exit` on server exit: the MCP SDK hides the process exit code. Revisit with S1-7.
+
+- S3-1 side DB: my version (branch `s3-1`, `6c182ff`) dropped on 2026-12-12 in favour of the one already on
+  `dev-D` (`multires_v2/`). Points to raise with A (L2 overlap, cap parameter, decorators) noted separately.
+
+---
+
 # S1-5 Repo cache, checkouts, runner image, container lifecycle (owner B, Sprint 1)
 
 Goal (§16 S1-5, WP3): give every run a pinned, read-only checkout of the task's `base_commit` (or stale commit)
